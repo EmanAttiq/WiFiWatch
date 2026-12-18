@@ -1,9 +1,12 @@
-
 from scapy.all import sniff, Dot11, Dot11Beacon, Dot11ProbeResp, Dot11Elt, RadioTap, Dot11AssoResp, Dot11ReassoResp
 
 import argparse
 import csv
 import json
+import re
+import shutil
+import subprocess
+import sys
 # Store discovered access points
 access_points = {}
 # Store discovered wireless clients
@@ -14,6 +17,9 @@ KNOWN_GOOD_BASELINE = []
 BASELINE_LOADED = False
 alerted_access_points = set()
 alerted_rogue_candidates = set()
+# Counters that distinguish "no frames arrived" from
+# "frames arrived but were not raw 802.11 (Dot11) frames".
+CAPTURE_STATS = {"total": 0, "dot11": 0, "beacon_probe": 0}
 def load_baseline(filename):
     global KNOWN_GOOD_BASELINE, BASELINE_LOADED
 
@@ -78,13 +84,13 @@ def discover_access_point(packet):
 
     # Check whether the packet contains a Wi-Fi beacon or probe response
     if not (packet.haslayer(Dot11Beacon) or packet.haslayer(Dot11ProbeResp)):
-        return
+        return None, False
 
     # Get the access point MAC address
     bssid = packet[Dot11].addr3
 
     if not bssid:
-        return
+        return None, False
 
     # Read the Wi-Fi network name (SSID)
     ssid = "<Hidden>"
@@ -121,8 +127,10 @@ def discover_access_point(packet):
         except AttributeError:
             pass
 
-    # Save or update the access point
-    if bssid not in access_points:
+    # Save or update the access point, deduplicated by BSSID and
+    # keeping the strongest signal seen for that BSSID.
+    is_new = bssid not in access_points
+    if is_new:
         access_points[bssid] = {
             "SSID": ssid,
             "Channel": channel,
@@ -145,16 +153,7 @@ def discover_access_point(packet):
         if channel != "Unknown":
             old_ap["Channel"] = channel
 
-    # Display discovered access points
-    print("\n--- WiFiWatch: Discovered Access Points ---")
-
-    for mac, details in access_points.items():
-        print(f"SSID: {details['SSID']}")
-        print(f"BSSID: {mac}")
-        print(f"Channel: {details['Channel']}")
-        print(f"Signal: {details['Signal']} dBm")
-        print("-------------------------------------------")
-
+    return bssid, is_new
 
 def record_client(client_mac, event, bssid=None):
 
@@ -172,7 +171,8 @@ def record_client(client_mac, event, bssid=None):
         return
 
     # Create a record for a newly discovered client
-    if client_mac not in clients:
+    is_new_client = client_mac not in clients
+    if is_new_client:
         clients[client_mac] = {
             "probe_requests": 0,
             "association_requests": 0,
@@ -197,11 +197,9 @@ def record_client(client_mac, event, bssid=None):
         client["data_frames"] += 1
 
     # Remember activity type
-    new_event = event not in client["events"]
     client["events"].add(event)
 
     # Remember the access point
-    new_ap = False
 
     if bssid and bssid.lower() != client_mac:
 
@@ -209,7 +207,6 @@ def record_client(client_mac, event, bssid=None):
 
         if bssid not in client["access_points"]:
             client["access_points"].add(bssid)
-            new_ap = True
 
         if event == "association":
             client["association_candidates"].add(bssid)
@@ -220,22 +217,13 @@ def record_client(client_mac, event, bssid=None):
         elif event == "association_confirmed":
             client["associated_bssids"].add(bssid)
 
-    # Display newly discovered clients or activity
-    if len(client["events"]) == 1 and sum(
-        client[k] for k in (
-            "probe_requests",
-            "association_requests",
-            "data_frames"
-        )
-    ) == 1:
-        print(f"\nNew client observed: {client_mac}")
-
-    elif new_event or new_ap:
-        print(f"\nClient activity: {client_mac}")
-        print(f"Activity type: {event}")
-
-    if new_ap:
-        print(f"Access point candidate: {bssid}")
+    # One line when a client is first seen; the organised client
+    # table is printed in the final report, not per frame.
+    if is_new_client:
+        if bssid and bssid.lower() != client_mac:
+            print(f"[Client] {client_mac} -> {bssid.lower()} ({event})")
+        else:
+            print(f"[Client] {client_mac} ({event})")
 
 def discover_client(packet):
 
@@ -247,8 +235,6 @@ def discover_client(packet):
     # 1. Probe Request
     # Management frame subtype = 4
     if dot11.type == 0 and dot11.subtype == 4:
-
-        print("PROBE REQUEST DETECTED:", dot11.addr2)
 
         record_client(
             client_mac=dot11.addr2,
@@ -284,10 +270,6 @@ def discover_client(packet):
                 bssid=dot11.addr2
             )
 
-            print(
-                f"ASSOCIATION CONFIRMED: "
-                f"{dot11.addr1} -> {dot11.addr2}"
-            )
 
     # 4. Data Frames
     elif dot11.type == 2:
@@ -549,76 +531,43 @@ def audit_security(packet):
         "wpa_tkip_warning": wpa_tkip_warning
     }
 
-    print("\n[SECURITY AUDIT]", flush=True)
-    print("BSSID:", bssid, flush=True)
-    print("Security:", security, flush=True)
-    print("Group ciphers:", group_ciphers, flush=True)
-    print("Pairwise ciphers:", pairwise_ciphers, flush=True)
-    print("Authentication:", authentication, flush=True)
-    print("PMF Capable:", pmf_capable, flush=True)
-    print("PMF Required:", pmf_required, flush=True)
-    print("WPS enabled:", wps_found, flush=True)
-    print("TKIP detected:", tkip_detected, flush=True)
-    if wpa_tkip_warning:
-        print("WARNING: WPA with TKIP detected - weak encryption!", flush=True)
+def canonical_security(security):
+    """Normalise encryption labels so baseline comparison is fair.
 
-def print_security_summary():
+    Live capture may report "WPA3-Personal" while a baseline (or a CSV
+    import) says "WPA3"; those are the same encryption for rogue
+    detection and must not be flagged as a mismatch.
+    """
+    if not security:
+        return "Unknown"
+    label = str(security).strip()
+    aliases = {
+        "WPA3-Personal": "WPA3",
+        "WPA3-SAE": "WPA3",
+        "SAE (PMF requirements not met)": "WPA3",
+        "WPA2-PSK": "WPA2",
+        "WPA2/WPA3": "WPA2/WPA3 transition",
+        "Enhanced Open (OWE)": "OWE",
+    }
+    return aliases.get(label, label)
 
-    print("\n========== SECURITY SUMMARY ==========")
-    print("\n========== INDIVIDUAL SECURITY AUDITS ==========")
 
-    for bssid, details in security_audits.items():
-        print("\n[SECURITY AUDIT]")
-        print("BSSID:", bssid)
-        print("Security:", details["security"])
-        print("Group ciphers:", details["group_ciphers"])
-        print("Pairwise ciphers:", details["pairwise_ciphers"])
-        print("Authentication:", details["authentication"])
-        print("WPS enabled:", details["wps"])
-        print("TKIP detected:", details["tkip"])
+def audit_flags(audit):
+    """Return the audit flags for one access point, per the requirements."""
+    if not audit:
+        return ["Unknown"]
+    flags = []
+    security = audit.get("security", "Unknown")
+    if security == "Open":
+        flags.append("OPEN")
+    elif security == "WEP":
+        flags.append("WEP")
+    if audit.get("tkip"):
+        flags.append("WPA-TKIP" if security == "WPA" else "TKIP")
+    if audit.get("wps") is True:
+        flags.append("WPS")
+    return flags or ["-"]
 
-    open_count = 0
-    wep_count = 0
-    wpa_tkip_count = 0
-    wps_count = 0
-    wpa2_count = 0
-    wpa3_count = 0
-
-    for bssid, details in security_audits.items():
-
-        security = details["security"]
-
-        if security == "Open":
-            open_count += 1
-
-        elif security == "WEP":
-            wep_count += 1
-
-        elif security == "WPA2":
-            wpa2_count += 1
-
-        elif security in ("WPA3", "WPA3-Personal"):
-            wpa3_count += 1
-
-        elif security == "WPA2/WPA3 transition":
-            wpa2_count += 1
-            wpa3_count += 1
-
-        if details["tkip"]:
-            wpa_tkip_count += 1
-
-        if details["wps"]:
-            wps_count += 1
-
-    print("Audited access points:", len(security_audits))
-    print("Open networks:", open_count)
-    print("WEP networks:", wep_count)
-    print("WPA2 networks:", wpa2_count)
-    print("WPA3 networks:", wpa3_count)
-    print("Networks using TKIP:", wpa_tkip_count)
-    print("Networks with WPS detected:", wps_count)
-
-    print("======================================")
 
 def detect_rogue_access_points():
 
@@ -647,7 +596,7 @@ def detect_rogue_access_points():
         expected_pairs = {
             (
                 entry["BSSID"].lower(),
-                entry["security"]
+                canonical_security(entry["security"])
             )
             for entry in trusted_entries
         }
@@ -658,7 +607,7 @@ def detect_rogue_access_points():
         }
 
         expected_security = {
-            entry["security"]
+            canonical_security(entry["security"])
             for entry in trusted_entries
         }
 
@@ -668,11 +617,12 @@ def detect_rogue_access_points():
             reasons.append("BSSID differs from trusted baseline")
 
         if observed_security != "Unknown":
-            if observed_security not in expected_security:
+            if canonical_security(observed_security) not in expected_security:
                 reasons.append(
                     "Encryption differs from trusted baseline"
                 )
-            elif (observed_bssid, observed_security) not in expected_pairs:
+            elif (observed_bssid,
+                  canonical_security(observed_security)) not in expected_pairs:
                 reasons.append(
                     "BSSID and security combination differs "
                     "from trusted baseline"
@@ -687,33 +637,6 @@ def detect_rogue_access_points():
             })
 
     return rogue_candidates
-
-def print_rogue_report():
-
-    rogue_candidates = detect_rogue_access_points()
-
-    print("\n========== ROGUE ACCESS POINT REPORT ==========")
-
-    if rogue_candidates is None:
-        print("Baseline not loaded.")
-        print("Rogue AP detection unavailable.")
-        return
-
-    if rogue_candidates:
-        for ap in rogue_candidates:
-            print("\n[ROGUE ACCESS POINT CANDIDATE]")
-            print("SSID:", ap["SSID"])
-            print("BSSID:", ap["BSSID"])
-            print("Security:", ap["security"])
-
-            for reason in ap["reasons"]:
-                print("Reason:", reason)
-
-    else:
-        print("No rogue access point candidates detected.")
-
-    print("\nTotal rogue candidates:", len(rogue_candidates))
-    print("===============================================")
 
 def load_airodump_csv(csv_file):
     """Load AP and client information from an airodump-ng CSV file."""
@@ -942,49 +865,6 @@ def analyze_channels():
     }
 
 
-def print_channel_analysis():
-
-    analysis = analyze_channels()
-
-    print("\n========== CHANNEL ANALYSIS ==========")
-
-    if not analysis["channel_counts"]:
-        print("No channel information available.")
-
-    else:
-        print("\nAccess Points Per Channel:")
-
-        for channel, count in analysis["channel_counts"].items():
-            print(f"Channel {channel}: {count} access point(s)")
-
-        print("\nCongested Channels:")
-
-        if analysis["congested_channels"]:
-
-            for item in analysis["congested_channels"]:
-                print(
-                    f"Channel {item['channel']}: "
-                    f"{item['access_points']} APs - "
-                    f"{item['status']}"
-                )
-        else:
-            print("No moderately or highly congested channels.")
-
-        print("\nPotentially Overlapping 2.4 GHz Channels:")
-
-        if analysis["overlapping_channels"]:
-
-            for item in analysis["overlapping_channels"]:
-                print(
-                    f"Channel {item['channel_1']} "
-                    f"and Channel {item['channel_2']} "
-                    f"may overlap."
-                )
-        else:
-            print("No overlapping 2.4 GHz channels detected.")
-
-    print("======================================")
-
 def build_report_data():
 
     rogue_candidates = detect_rogue_access_points()
@@ -1003,11 +883,14 @@ def build_report_data():
     ap_report = []
 
     for bssid, details in sorted_aps:
+        audit = security_audits.get(bssid, {})
         ap_report.append({
             "BSSID": bssid,
             "SSID": details["SSID"],
             "Channel": details["Channel"],
-            "Signal": details["Signal"]
+            "Signal": details["Signal"],
+            "security": audit.get("security", "Unknown"),
+            "flags": audit_flags(audit)
         })
 
     client_report = []
@@ -1020,6 +903,10 @@ def build_report_data():
             "data_frames": details["data_frames"],
             "csv_packets": details.get("csv_packets"),
             "access_points": sorted(details["access_points"]),
+            "observed_bssids": sorted(details.get("observed_bssids", set())),
+            "csv_reported_bssids": sorted(
+                details.get("csv_reported_bssids", set())
+            ),
             "associated_bssids": sorted(details["associated_bssids"]),
             "association_candidates": sorted(
                 details["association_candidates"]
@@ -1083,17 +970,164 @@ def build_report_data():
         "wpa3_networks": wpa3_count,
         "networks_using_tkip": tkip_count,
         "networks_with_wps_detected": wps_count,
-        "total_rogue_candidates": len(rogue_candidates)
+        "total_rogue_candidates": len(rogue_candidates or [])
     }
 
     return {
     "access_points": ap_report,
     "clients": client_report,
     "security_audits": security_report,
-    "rogue_candidates": rogue_candidates,
+    "baseline_loaded": BASELINE_LOADED,
+    "rogue_candidates": rogue_candidates or [],
     "channel_analysis": channel_analysis,
     "summary": summary
 }
+
+def _signal_text(signal):
+    return f"{signal} dBm" if isinstance(signal, int) else "Unknown"
+
+
+def format_report(report_data):
+    """
+    Build the organised report once, as text.
+
+    The exact same text is printed on the terminal and saved to the
+    TXT report file, as the requirements ask for.
+    """
+    summary = report_data["summary"]
+    lines = []
+    add = lines.append
+
+    add("=" * 72)
+    add("WiFiWatch Report")
+    add("=" * 72)
+    add(f"Access points: {summary['total_access_points']}   "
+        f"Clients: {summary['total_clients']}   "
+        f"Audited: {summary['audited_access_points']}")
+    if report_data.get("baseline_loaded"):
+        add(f"Rogue candidates: {summary['total_rogue_candidates']}")
+    else:
+        add("Rogue candidates: baseline not loaded, detection unavailable")
+
+    # --- Access points, deduplicated by BSSID, sorted by signal ---
+    add("")
+    add("-" * 72)
+    add("Access Points (sorted by signal strength)")
+    add("-" * 72)
+    if report_data["access_points"]:
+        add(f"{'SSID':<24} {'BSSID':<17} {'CH':>3} {'Signal':>8}  "
+            f"{'Encryption':<22} Flags")
+        add(f"{'-' * 24} {'-' * 17} {'-' * 3} {'-' * 8}  "
+            f"{'-' * 22} {'-' * 12}")
+        for ap in report_data["access_points"]:
+            ssid = str(ap["SSID"])[:24]
+            add(f"{ssid:<24} {ap['BSSID']:<17} {str(ap['Channel']):>3} "
+                f"{_signal_text(ap['Signal']):>8}  "
+                f"{ap.get('security', 'Unknown'):<22} "
+                f"{', '.join(ap.get('flags', ['-']))}")
+    else:
+        add("No access points discovered.")
+
+    # --- Clients mapped to the BSSID they communicate with ---
+    add("")
+    add("-" * 72)
+    add("Clients")
+    add("-" * 72)
+    if report_data["clients"]:
+        show_csv = any(c.get("csv_packets") is not None
+                       for c in report_data["clients"])
+        header = (f"{'Client MAC':<17} {'BSSID(s)':<35} "
+                  f"{'Probes':>6} {'Data':>6} {'Assoc.':>6}")
+        if show_csv:
+            header += f" {'CSV pkts':>8}"
+        add(header)
+        add(f"{'-' * 17} {'-' * 35} {'-' * 6} {'-' * 6} {'-' * 6}"
+            + (f" {'-' * 8}" if show_csv else ""))
+        for client in report_data["clients"]:
+            bssids = (client.get("associated_bssids")
+                      or client.get("access_points") or [])
+            bssid_text = ", ".join(bssids) if bssids else "-"
+            row = (f"{client['MAC']:<17} {bssid_text:<35} "
+                   f"{client['probe_requests']:>6} "
+                   f"{client['data_frames']:>6} "
+                   f"{client['association_requests']:>6}")
+            if show_csv:
+                csv_packets = client.get("csv_packets")
+                row += f" {csv_packets if csv_packets is not None else '-':>8}"
+            add(row)
+        add("BSSID(s) shows confirmed associations first, otherwise the")
+        add("access point(s) the client was observed communicating with.")
+        add("'-' means the client was only seen probing, not associated.")
+    else:
+        add("No clients discovered.")
+
+    # --- Encryption audit ---
+    add("")
+    add("-" * 72)
+    add("Encryption Audit")
+    add("-" * 72)
+    add(f"Open networks:          {summary['open_networks']}")
+    add(f"WEP networks:           {summary['wep_networks']}")
+    add(f"WPA2 networks:          {summary['wpa2_networks']}")
+    add(f"WPA3 networks:          {summary['wpa3_networks']}")
+    add(f"Networks using TKIP:    {summary['networks_using_tkip']}")
+    add(f"Networks with WPS:      {summary['networks_with_wps_detected']}")
+    flagged = [ap for ap in report_data["access_points"]
+               if ap.get("flags") and ap["flags"] != ["-"]]
+    if flagged:
+        add("")
+        add("Flagged access points:")
+        for ap in flagged:
+            add(f"  {ap['SSID']} ({ap['BSSID']}) - "
+                f"{ap.get('security', 'Unknown')}: "
+                f"{', '.join(ap['flags'])}")
+    else:
+        add("No open, WEP, TKIP or WPS access points flagged.")
+    if any(audit.get("wps") is None
+           for audit in report_data["security_audits"].values()):
+        add("Note: WPS status is not available from CSV input.")
+
+    # --- Rogue access points ---
+    add("")
+    add("-" * 72)
+    add("Rogue Access Point Candidates")
+    add("-" * 72)
+    if not report_data.get("baseline_loaded"):
+        add("Baseline not loaded; rogue detection unavailable.")
+    elif report_data["rogue_candidates"]:
+        for ap in report_data["rogue_candidates"]:
+            add(f"  {ap['SSID']} ({ap['BSSID']}) - {ap['security']}")
+            for reason in ap["reasons"]:
+                add(f"      Reason: {reason}")
+    else:
+        add("No rogue access point candidates detected.")
+
+    # --- Channel analysis (stretch) ---
+    channel_data = report_data["channel_analysis"]
+    add("")
+    add("-" * 72)
+    add("Channel Analysis")
+    add("-" * 72)
+    if channel_data["channel_counts"]:
+        for channel, count in channel_data["channel_counts"].items():
+            add(f"  Channel {channel}: {count} access point(s)")
+        if channel_data["congested_channels"]:
+            add("  Congested channels:")
+            for item in channel_data["congested_channels"]:
+                add(f"    Channel {item['channel']}: "
+                    f"{item['access_points']} APs - {item['status']}")
+        if channel_data["overlapping_channels"]:
+            add("  Potentially overlapping 2.4 GHz channels:")
+            for item in channel_data["overlapping_channels"]:
+                add(f"    Channel {item['channel_1']} and "
+                    f"Channel {item['channel_2']} may overlap.")
+    else:
+        add("No channel information available.")
+
+    add("")
+    add("=" * 72)
+    return "\n".join(lines) + "\n"
+
 
 def write_json_report(filename, report_data):
 
@@ -1104,114 +1138,9 @@ def write_json_report(filename, report_data):
 
 
 def write_txt_report(filename, report_data):
-
+    """Save the same organised report that is shown on the terminal."""
     with open(filename, "w", encoding="utf-8") as file:
-
-        file.write("========== WIFIWATCH REPORT ==========\n")
-
-        file.write("\n========== ACCESS POINTS ==========\n")
-
-        for ap in report_data["access_points"]:
-            file.write(f"\nSSID: {ap['SSID']}\n")
-            file.write(f"BSSID: {ap['BSSID']}\n")
-            file.write(f"Channel: {ap['Channel']}\n")
-            file.write(f"Signal: {ap['Signal']}\n")
-
-        file.write("\n========== WIRELESS CLIENTS ==========\n")
-
-        for client in report_data["clients"]:
-            file.write(f"\nClient MAC: {client['MAC']}\n")
-            file.write(
-                f"Probe requests: {client['probe_requests']}\n"
-            )
-            file.write(
-                f"Association requests: {client['association_requests']}\n"
-            )
-            file.write(f"Data frames: {client['data_frames']}\n")
-
-            if client["csv_packets"] is not None:
-                file.write(f"CSV packet count: {client['csv_packets']}\n")
-
-            file.write(
-                f"Associated BSSIDs: {client['associated_bssids']}\n"
-            )
-
-        file.write("\n========== SECURITY AUDITS ==========\n")
-
-        for bssid, details in report_data["security_audits"].items():
-            file.write(f"\nBSSID: {bssid}\n")
-            file.write(f"Security: {details['security']}\n")
-            file.write(
-                f"Group ciphers: {details['group_ciphers']}\n"
-            )
-            file.write(
-                f"Pairwise ciphers: {details['pairwise_ciphers']}\n"
-            )
-            file.write(
-                f"Authentication: {details['authentication']}\n"
-            )
-
-            if details["wps"] is None:
-                wps_status = "Not available in CSV"
-            else:
-                wps_status = details["wps"]
-
-            file.write(f"WPS enabled: {wps_status}\n")
-            file.write(f"TKIP detected: {details['tkip']}\n")
-
-        file.write("\n========== ROGUE AP REPORT ==========\n")
-
-        if report_data["rogue_candidates"]:
-            for ap in report_data["rogue_candidates"]:
-                file.write(f"\nSSID: {ap['SSID']}\n")
-                file.write(f"BSSID: {ap['BSSID']}\n")
-                file.write(f"Security: {ap['security']}\n")
-                file.write(f"Reasons: {ap['reasons']}\n")
-        else:
-            file.write("No rogue AP candidates detected.\n")
-        # Channel Analysis
-        channel_data = report_data["channel_analysis"]
-
-        file.write("\n========== CHANNEL ANALYSIS ==========\n")
-
-        file.write("\nAccess Points Per Channel:\n")
-
-        for channel, count in channel_data["channel_counts"].items():
-            file.write(
-                f"Channel {channel}: {count} access point(s)\n"
-            )
-
-        file.write("\nCongested Channels:\n")
-
-        if channel_data["congested_channels"]:
-
-            for item in channel_data["congested_channels"]:
-                file.write(
-                    f"Channel {item['channel']}: "
-                    f"{item['access_points']} APs - "
-                    f"{item['status']}\n"
-                )
-        else:
-            file.write("No congested channels detected.\n")
-
-        file.write("\nPotentially Overlapping Channels:\n")
-
-        if channel_data["overlapping_channels"]:
-
-            for item in channel_data["overlapping_channels"]:
-                file.write(
-                    f"Channel {item['channel_1']} and "
-                    f"Channel {item['channel_2']} may overlap.\n"
-                )
-        else:
-            file.write("No overlapping channels detected.\n")
-        file.write("\n========== SUMMARY ==========\n")
-
-        for key, value in report_data["summary"].items():
-            file.write(f"{key}: {value}\n")
-
-        file.write("\n======================================\n")
-
+        file.write(format_report(report_data))
     print("TXT report saved:", filename)
 
 def alert_new_access_point(bssid):
@@ -1225,7 +1154,7 @@ def alert_new_access_point(bssid):
 
     ssid = details.get("SSID", "<Hidden>")
     channel = details.get("Channel", "Unknown")
-    security = details.get("Security", "Unknown")
+    security = security_audits.get(bssid, {}).get("security", "Unknown")
     signal = details.get("Signal", "Unknown")
 
     print("\n" + "!" * 45)
@@ -1264,133 +1193,152 @@ def alert_new_access_point(bssid):
         print("!" * 45 + "\n")
 
 def process_packet(packet, watch=False):
-
+    """Handle one captured frame. Passive only: nothing is transmitted."""
+    CAPTURE_STATS["total"] += 1
+    if packet.haslayer(Dot11):
+        CAPTURE_STATS["dot11"] += 1
     if packet.haslayer(Dot11Beacon) or packet.haslayer(Dot11ProbeResp):
+        CAPTURE_STATS["beacon_probe"] += 1
 
-        bssid = packet[Dot11].addr3
-
-        is_new = (
-            bssid is not None
-            and bssid not in access_points
-        )
-
-        discover_access_point(packet)
-
-        if watch and is_new and bssid in access_points:
-            alert_new_access_point(bssid)
-
-    discover_client(packet)
+    bssid, is_new_ap = discover_access_point(packet)
+    # Audit before announcing, so the encryption is known.
     audit_security(packet)
+    discover_client(packet)
+
+    if is_new_ap and bssid in access_points:
+        if watch:
+            # Stretch: alert immediately on a new AP / rogue candidate.
+            alert_new_access_point(bssid)
+        else:
+            details = access_points[bssid]
+            security = security_audits.get(bssid, {}).get(
+                "security", "Unknown")
+            print(f"[AP] {details['SSID']} ({bssid}) "
+                  f"CH {details['Channel']} "
+                  f"{_signal_text(details['Signal'])} {security}")
+
+def _iw_output(args):
+    """Run `iw` and return stdout, '' on failure, or None if iw is absent."""
+    if not shutil.which("iw"):
+        return None
+    try:
+        result = subprocess.run(
+            ["iw"] + args, capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
+def interface_type(interface):
+    """Return the nl80211 type of an interface, e.g. 'monitor'/'managed'."""
+    output = _iw_output(["dev", interface, "info"])
+    if output is None:
+        return None  # Cannot verify: iw is not installed.
+    if not output:
+        return "missing"
+    match = re.search(r"^\s*type\s+(\S+)", output, re.MULTILINE)
+    return match.group(1) if match else "unknown"
+
+
+def monitor_interfaces():
+    """List interfaces currently in monitor mode, according to `iw dev`."""
+    output = _iw_output(["dev"]) or ""
+    found = []
+    for match in re.finditer(
+        r"Interface\s+(\S+)(.*?)(?=\n\s*Interface\s+|\Z)",
+        output,
+        re.DOTALL,
+    ):
+        if re.search(r"^\s*type\s+monitor\s*$", match.group(2), re.MULTILINE):
+            found.append(match.group(1))
+    return found
+
+
+def resolve_monitor_interface(interface):
+    """
+    Return an interface that is really in monitor mode, or None.
+
+    WiFiWatch can only see beacon/probe frames on a monitor interface.
+    The common mistake is passing wlan0 after `airmon-ng start wlan0`
+    has created wlan0mon, so if exactly one monitor interface exists,
+    use it and say so instead of silently reporting zero results.
+    """
+    iface_type = interface_type(interface)
+
+    if iface_type is None:
+        print("[WiFiWatch] Warning: 'iw' not found, so monitor mode "
+              "could not be verified.")
+        return interface
+
+    if iface_type == "monitor":
+        return interface
+
+    monitors = monitor_interfaces()
+    if len(monitors) == 1:
+        print(f"[WiFiWatch] '{interface}' is type '{iface_type}', "
+              f"not monitor. Using monitor interface "
+              f"'{monitors[0]}' instead.")
+        return monitors[0]
+
+    print(f"[WiFiWatch] Error: '{interface}' is type '{iface_type}', "
+          "not monitor, so no 802.11 frames can be captured on it.")
+    if monitors:
+        print("[WiFiWatch] Monitor interface(s) available: "
+              + ", ".join(monitors))
+        print("[WiFiWatch] Re-run with --interface <one of the above>.")
+    else:
+        print("[WiFiWatch] Enable monitor mode first, for example:")
+        print("    sudo airmon-ng check kill")
+        print(f"    sudo airmon-ng start {interface}")
+        print("    sudo python3 wifiwatch.py --interface wlan0mon")
+    return None
+
 
 def run_live_capture(interface, watch=False):
+    interface = resolve_monitor_interface(interface)
+    if interface is None:
+        return False
+
+    if watch:
+        print("\n[WiFiWatch] Continuous Watch Mode is active.")
+        print("[WiFiWatch] Listening for new access points and rogue candidates...")
+    print(f"[WiFiWatch] Capturing on {interface}. Press Ctrl+C to stop.\n")
+
     try:
-        if watch:
-            print("\n[WiFiWatch] Continuous Watch Mode is active.")
-            print("[WiFiWatch] Listening for new access points and rogue candidates...")
-            print("[WiFiWatch] Press Ctrl+C to stop.\n")
-
+        try:
+            # monitor=True is required when Scapy is using libpcap;
+            # without it, frames may not be delivered as Dot11.
             sniff(
                 iface=interface,
-                prn=lambda packet: process_packet(packet, watch=True),
-                store=False
+                prn=lambda packet: process_packet(packet, watch=watch),
+                store=False,
+                monitor=True,
             )
-        else:
+        except TypeError:
+            # Older Scapy versions do not accept the monitor argument.
             sniff(
                 iface=interface,
-                prn=process_packet,
-                store=False
+                prn=lambda packet: process_packet(packet, watch=watch),
+                store=False,
             )
-
     except KeyboardInterrupt:
         print("\n[WiFiWatch] Monitoring stopped by user.")
 
-def print_final_report():
+    # Diagnostic only, so an empty result explains itself instead of
+    # silently reporting zero (the original bug report).
+    if CAPTURE_STATS["dot11"] == 0:
+        print(f"[WiFiWatch] Warning: {CAPTURE_STATS['total']} packet(s) "
+              "received, but no raw 802.11 frames. Check the interface "
+              "is in monitor mode and tuned to a channel with nearby "
+              "access points.")
+    return True
 
-    print("\n========== FINAL REPORT ==========")
-
-    print("Total access points discovered:", len(access_points))
-    print("Total clients discovered:", len(clients))
-
-    print("\n--- Access Point Discovery Results ---")
-
-    if not access_points:
-        print("No access points discovered.")
-
-    else:
-        sorted_aps = sorted(
-            access_points.items(),
-            key=lambda item: (
-                isinstance(item[1]["Signal"], int),
-                item[1]["Signal"]
-                if isinstance(item[1]["Signal"], int)
-                else -999
-            ),
-            reverse=True
-        )
-
-        for bssid, details in sorted_aps:
-
-            print("\nSSID:", details["SSID"])
-            print("BSSID:", bssid)
-            print("Channel:", details["Channel"])
-            print("Signal:", details["Signal"], "dBm")
-
-            security = security_audits.get(
-                bssid, {}
-            ).get("security", "Unknown")
-
-            print("Security:", security)
-            print("-----------------------------------")
-
-    print("\n--- Client Discovery Results ---")
-
-    if not clients:
-        print("No clients discovered.")
-
-    for mac, details in clients.items():
-
-        print("\nClient MAC:", mac)
-        print("Probe requests:", details["probe_requests"])
-        print("Association requests:", details["association_requests"])
-        print("Data frames:", details["data_frames"])
-
-        if "csv_packets" in details:
-            print("CSV packet count:", details["csv_packets"])
-
-        print("\nObserved AP Relationships:")
-
-        observed = details.get("observed_bssids", set())
-
-        if observed:
-            for ap in sorted(observed):
-                print(" ", ap)
-        else:
-            print(" None")
-
-        print("\nAssociation Candidates:")
-
-        candidates = details.get("association_candidates", set())
-
-        if candidates:
-            for ap in sorted(candidates):
-                print(" ", ap)
-        else:
-            print(" None")
-
-        print("\nConfirmed Associations:")
-
-        confirmed = details.get("associated_bssids", set())
-
-        if confirmed:
-            for ap in sorted(confirmed):
-                print(" ", ap)
-        else:
-            print(" None")
-
-    print_security_summary()
-    print_rogue_report()
-    print_channel_analysis()
-    print("\n=================================")
+def print_final_report(report_data=None):
+    if report_data is None:
+        report_data = build_report_data()
+    print()
+    print(format_report(report_data), end="")
 
 def main():
 
@@ -1447,13 +1395,13 @@ def main():
         load_airodump_csv(args.csv_file)
 
     else:
-        run_live_capture(args.interface, watch=args.watch)
+        captured = run_live_capture(args.interface, watch=args.watch)
+        if not captured:
+            sys.exit(2)
 
-    # Display final results
-    print_final_report()
-
-    # Prepare and save reports
+    # Build the report once, display it, then save the same report
     report_data = build_report_data()
+    print_final_report(report_data)
 
     write_txt_report(
         args.txt_report,
@@ -1468,4 +1416,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 
